@@ -1,6 +1,6 @@
 {
     "name": "webmdmx",
-    "version": "1.0.14",
+    "version": "1.0.15",
     "description": "WebM/Matroska demultiplexer",
     "filters": [
         "webmdmx"

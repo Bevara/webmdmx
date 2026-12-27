@@ -614,21 +614,20 @@ static const char *webmdmx_probe_data(const u8 *data, u32 size, GF_FilterProbeSc
 	return "video/x-matroska";
 }
 
+#define WEBM_MIMES "video/webm|audio/webm|video/x-matroska|audio/x-matroska|video/matroska|application/x-matroska"
+
 static const GF_FilterCapability WebMDmxCaps[] =
 	{
 		/* one set for all tracks: a file is only looked up in the first set that
 		 * takes it, so that sound in a second one is never found when filters are
 		 * loaded on demand. AC-3, E-AC-3 and TrueHD are unframed, see
 		 * webmdmx_open: a reframer may come in between, which cannot be told here
-		 * without telling it of the others. Raw sound is not told either: the graph
-		 * would then be built without the decoder that the other codecs need. It is
-		 * connected all the same beside a picture, but a file with raw sound alone
-		 * finds no way out. */
+		 * without telling it of the others. */
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "webm|mkv"),
 		/* the MIME types are needed: once a server gives one, GPAC no longer
 		 * trusts the extension. The other demultiplexers declare theirs too. */
-		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "video/webm|audio/webm|video/x-matroska|audio/x-matroska|video/matroska|application/x-matroska"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, WEBM_MIMES),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AV1),
@@ -645,6 +644,16 @@ static const GF_FilterCapability WebMDmxCaps[] =
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AC3),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_EAC3),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_TRUEHD),
+		{0},
+		/* raw sound, once the file is open only: told before, the graph would be
+		 * built without the decoder that the other codecs need, and not told at all,
+		 * nothing could bring it to what the sound card takes. A file with raw sound
+		 * alone finds no way out. */
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "webm|mkv"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, WEBM_MIMES),
+		CAP_UINT(GF_CAPS_OUTPUT_LOADED_FILTER, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
+		CAP_UINT(GF_CAPS_OUTPUT_LOADED_FILTER, GF_PROP_PID_CODECID, GF_CODECID_RAW),
 };
 
 GF_FilterRegister WebMDmxRegister = {
