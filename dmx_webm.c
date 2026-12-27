@@ -10,11 +10,16 @@
  *  full local file and opens it directly via gf_fopen/gf_fseek/gf_fread,
  *  wrapped as a nestegg_io.
  *
- *  One output PID is declared per exposed track: the first AV1/VP8/VP9
- *  video track, plus every Vorbis/Opus audio track - these are the codecs
- *  currently paired with a decoder (libaom for AV1, libvpx for VP8/VP9,
- *  vorbis for Vorbis, libopus for Opus). Tracks in any other codec are
- *  skipped.
+ *  One output PID is declared per exposed track: the first video track, in
+ *  AV1, VP8, VP9, H.264 or HEVC, plus every audio track in Vorbis, Opus, AAC,
+ *  FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD or MLP - the codecs that a filter of
+ *  the player decodes from packets. Tracks in any other codec are skipped, as
+ *  are those whose packets are compressed; the bytes that some tools take off
+ *  the start of every packet are put back.
+ *
+ *  Matroska gives the time a picture is shown at, not the time it is decoded
+ *  at: for H.264 and HEVC the latter is worked out from the order of the
+ *  former (see video_packet).
  */
 
 #include <gpac/filters.h>
@@ -23,6 +28,31 @@
 #include <string.h>
 
 #include <nestegg/nestegg.h>
+
+/* pictures that may be decoded ahead of the one shown: 16 in both codecs */
+#define REORDER 17
+
+/* the times of the packets are given in microseconds */
+#define TIMESCALE 1000000
+
+typedef struct
+{
+	GF_FilterPid *opid;
+	/* what is missing at the start of every packet */
+	const u8 *head;
+	u32 head_size;
+	/* duration of a packet, 0 if the file does not say */
+	u64 duration;
+
+	/* H.264 and HEVC: the packets whose decoding time is not known yet, and the
+	 * presentation times that were not given as decoding times yet, sorted */
+	Bool reorder;
+	GF_FilterPacket *wait[REORDER];
+	u64 cts[REORDER], times[REORDER];
+	u32 nb_wait;
+	u64 shift, last_dts;
+	Bool started;
+} Track;
 
 typedef struct
 {
@@ -34,9 +64,9 @@ typedef struct
 	Bool is_playing;
 
 	nestegg *demux;
-	/* one output PID per exposed track, indexed by nestegg track number;
-	 * NULL for tracks we skip. Packets are routed with this table. */
-	GF_FilterPid **opids;
+	/* indexed by nestegg track number, opid being NULL for tracks we skip.
+	 * Packets are routed with this table. */
+	Track *tracks;
 	u32 nb_tracks;
 	Bool has_video_track, has_track;
 } GF_WebMDmxCtx;
@@ -45,7 +75,7 @@ static int64_t webm_io_read(void *buffer, size_t length, void *userdata)
 {
 	GF_WebMDmxCtx *ctx = (GF_WebMDmxCtx *)userdata;
 	size_t nb_read = gf_fread(buffer, length, ctx->fp);
-	if (!nb_read && length) return feof(ctx->fp) ? 0 : -1;
+	if (!nb_read && length) return gf_feof(ctx->fp) ? 0 : -1;
 	return (int64_t)nb_read;
 }
 
@@ -61,6 +91,12 @@ static int64_t webm_io_tell(void *userdata)
 	return (int64_t)gf_ftell(ctx->fp);
 }
 
+static void drop_waiting(Track *tk)
+{
+	while (tk->nb_wait)
+		gf_filter_pck_discard(tk->wait[--tk->nb_wait]);
+}
+
 static GF_Err webmdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
 	const GF_PropertyValue *p;
@@ -69,15 +105,16 @@ static GF_Err webmdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 	if (is_remove)
 	{
 		ctx->ipid = NULL;
-		if (ctx->opids)
+		if (ctx->tracks)
 		{
 			u32 i;
 			for (i = 0; i < ctx->nb_tracks; i++)
 			{
-				if (ctx->opids[i]) gf_filter_pid_remove(ctx->opids[i]);
+				drop_waiting(&ctx->tracks[i]);
+				if (ctx->tracks[i].opid) gf_filter_pid_remove(ctx->tracks[i].opid);
 			}
-			gf_free(ctx->opids);
-			ctx->opids = NULL;
+			gf_free(ctx->tracks);
+			ctx->tracks = NULL;
 			ctx->nb_tracks = 0;
 		}
 		return GF_OK;
@@ -156,9 +193,9 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 		return GF_NON_COMPLIANT_BITSTREAM;
 
 	ctx->nb_tracks = track_count;
-	ctx->opids = gf_malloc(sizeof(GF_FilterPid *) * (track_count ? track_count : 1));
-	if (!ctx->opids) return GF_OUT_OF_MEM;
-	memset(ctx->opids, 0, sizeof(GF_FilterPid *) * (track_count ? track_count : 1));
+	ctx->tracks = gf_malloc(sizeof(Track) * (track_count ? track_count : 1));
+	if (!ctx->tracks) return GF_OUT_OF_MEM;
+	memset(ctx->tracks, 0, sizeof(Track) * (track_count ? track_count : 1));
 
 	for (i = 0; i < track_count; i++)
 	{
@@ -166,6 +203,15 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 		int nestegg_codec = nestegg_track_codec_id(ctx->demux, i);
 		u32 gpac_codec;
 		GF_FilterPid *opid;
+		unsigned char *head;
+		size_t head_size;
+		uint64_t duration = 0;
+
+		if (nestegg_track_stripped_header(ctx->demux, i, &head, &head_size) != 0)
+		{
+			GF_LOG(GF_LOG_WARNING, GF_LOG_CONTAINER, ("[WebMDmx] Track %d is compressed or encrypted, skipped\n", i + 1));
+			continue;
+		}
 
 		if (track_type == NESTEGG_TRACK_VIDEO)
 		{
@@ -179,6 +225,8 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 			case NESTEGG_CODEC_AV1: gpac_codec = GF_CODECID_AV1; break;
 			case NESTEGG_CODEC_VP8: gpac_codec = GF_CODECID_VP8; break;
 			case NESTEGG_CODEC_VP9: gpac_codec = GF_CODECID_VP9; break;
+			case NESTEGG_CODEC_AVC: gpac_codec = GF_CODECID_AVC; break;
+			case NESTEGG_CODEC_HEVC: gpac_codec = GF_CODECID_HEVC; break;
 			default: continue;
 			}
 
@@ -187,7 +235,7 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 			gf_filter_pid_set_property(opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_VISUAL));
 			gf_filter_pid_set_property(opid, GF_PROP_PID_CODECID, &PROP_UINT(gpac_codec));
 			gf_filter_pid_set_property(opid, GF_PROP_PID_UNFRAMED, &PROP_BOOL(GF_FALSE));
-			gf_filter_pid_set_property(opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(1000000000));
+			gf_filter_pid_set_property(opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(TIMESCALE));
 
 			memset(&vparams, 0, sizeof(vparams));
 			if (nestegg_track_video_params(ctx->demux, i, &vparams) == 0)
@@ -195,6 +243,8 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 				gf_filter_pid_set_property(opid, GF_PROP_PID_WIDTH, &PROP_UINT(vparams.width));
 				gf_filter_pid_set_property(opid, GF_PROP_PID_HEIGHT, &PROP_UINT(vparams.height));
 			}
+			if ((nestegg_track_default_duration(ctx->demux, i, &duration) == 0) && (duration > 1000000) && (duration < 4000000000ULL))
+				gf_filter_pid_set_property(opid, GF_PROP_PID_FPS, &PROP_FRAC_INT(1000000000, (u32)duration));
 			ctx->has_video_track = GF_TRUE;
 		}
 		else if (track_type == NESTEGG_TRACK_AUDIO)
@@ -205,6 +255,12 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 			{
 			case NESTEGG_CODEC_VORBIS: gpac_codec = GF_CODECID_VORBIS; break;
 			case NESTEGG_CODEC_OPUS: gpac_codec = GF_CODECID_OPUS; break;
+			case NESTEGG_CODEC_AAC: gpac_codec = GF_CODECID_AAC_MPEG4; break;
+			case NESTEGG_CODEC_FLAC: gpac_codec = GF_CODECID_FLAC; break;
+			case NESTEGG_CODEC_MP3: gpac_codec = GF_CODECID_MPEG_AUDIO; break;
+			case NESTEGG_CODEC_AC3: gpac_codec = GF_CODECID_AC3; break;
+			case NESTEGG_CODEC_EAC3: gpac_codec = GF_CODECID_EAC3; break;
+			case NESTEGG_CODEC_TRUEHD: gpac_codec = GF_CODECID_TRUEHD; break;
 			default: continue;
 			}
 
@@ -212,8 +268,12 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 			if (!opid) continue;
 			gf_filter_pid_set_property(opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_AUDIO));
 			gf_filter_pid_set_property(opid, GF_PROP_PID_CODECID, &PROP_UINT(gpac_codec));
-			gf_filter_pid_set_property(opid, GF_PROP_PID_UNFRAMED, &PROP_BOOL(GF_FALSE));
-			gf_filter_pid_set_property(opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(1000000000));
+			/* Matroska gives no configuration for these, that a multiplexer
+			 * would wait for: they are left to the filters that read it from the
+			 * frames */
+			gf_filter_pid_set_property(opid, GF_PROP_PID_UNFRAMED, &PROP_BOOL(
+				(gpac_codec == GF_CODECID_AC3) || (gpac_codec == GF_CODECID_EAC3) || (gpac_codec == GF_CODECID_TRUEHD)));
+			gf_filter_pid_set_property(opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(TIMESCALE));
 
 			memset(&aparams, 0, sizeof(aparams));
 			if (nestegg_track_audio_params(ctx->demux, i, &aparams) == 0)
@@ -223,6 +283,11 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 				if (aparams.channels)
 					gf_filter_pid_set_property(opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(aparams.channels));
 			}
+
+			/* the times of the blocks are rounded to the millisecond: without a
+			 * duration, the length of the packets would be taken from them */
+			if ((gpac_codec == GF_CODECID_AAC_MPEG4) && (aparams.rate > 0) && (nestegg_track_default_duration(ctx->demux, i, &duration) != 0))
+				duration = (uint64_t)(1024 * 1000000000.0 / aparams.rate);
 
 			/* Vorbis needs its three Xiph setup headers as decoder config, in
 			 * the layout dec_vorbis.c reads back: a series of "u16 size +
@@ -258,16 +323,75 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 		}
 		else continue;
 
-		ctx->opids[i] = opid;
+		/* the configuration that MP4 gives too, which for FLAC goes without the
+		 * four letters of the file */
+		if ((gpac_codec == GF_CODECID_AVC) || (gpac_codec == GF_CODECID_HEVC) || (gpac_codec == GF_CODECID_AAC_MPEG4) || (gpac_codec == GF_CODECID_FLAC))
+		{
+			unsigned char *dsi = NULL;
+			size_t dsi_size = 0;
+			if (nestegg_track_codec_data(ctx->demux, i, 0, &dsi, &dsi_size) == 0)
+			{
+				if ((gpac_codec == GF_CODECID_FLAC) && (dsi_size > 4) && !memcmp(dsi, "fLaC", 4))
+				{
+					dsi += 4;
+					dsi_size -= 4;
+				}
+				if (dsi_size)
+					gf_filter_pid_set_property(opid, GF_PROP_PID_DECODER_CONFIG, &PROP_DATA((u8 *)dsi, (u32)dsi_size));
+			}
+		}
+
+		ctx->tracks[i].opid = opid;
+		ctx->tracks[i].head = head;
+		ctx->tracks[i].head_size = (u32)head_size;
+		ctx->tracks[i].reorder = ((gpac_codec == GF_CODECID_AVC) || (gpac_codec == GF_CODECID_HEVC)) ? GF_TRUE : GF_FALSE;
+		if (duration || (nestegg_track_default_duration(ctx->demux, i, &duration) == 0))
+			ctx->tracks[i].duration = duration;
 		ctx->has_track = GF_TRUE;
 	}
 
 	if (!ctx->has_track)
 	{
-		GF_LOG(GF_LOG_WARNING, GF_LOG_CONTAINER, ("[WebMDmx] No AV1/VP8/VP9 video nor Vorbis/Opus audio track found in WebM/Matroska container\n"));
+		GF_LOG(GF_LOG_WARNING, GF_LOG_CONTAINER, ("[WebMDmx] No track that the player decodes found in WebM/Matroska container\n"));
 	}
 
 	return GF_OK;
+}
+
+/* Sends the first packet waiting. Its decoding time is the smallest of the
+ * presentation times that are left: pictures are decoded in one order and shown
+ * in another, at the same pace. That may be later than the picture is shown, so
+ * that all are shown later by the same time, which the delay of the PID tells. */
+static void video_packet(Track *tk)
+{
+	u32 i;
+	GF_FilterPacket *pck = tk->wait[0];
+	u64 dts;
+
+	if (!tk->started)
+	{
+		/* the packets in order against the times in order */
+		for (i = 0; i < tk->nb_wait; i++)
+			if ((tk->times[i] > tk->cts[i]) && (tk->times[i] - tk->cts[i] > tk->shift))
+				tk->shift = tk->times[i] - tk->cts[i];
+		if (tk->shift)
+			gf_filter_pid_set_property(tk->opid, GF_PROP_PID_DELAY, &PROP_LONGSINT(-(s64)tk->shift));
+		tk->started = GF_TRUE;
+	}
+	dts = tk->times[0];
+	if (dts > tk->cts[0] + tk->shift)
+		dts = tk->cts[0] + tk->shift;
+	if (dts < tk->last_dts)
+		dts = tk->last_dts;
+	tk->last_dts = dts;
+	gf_filter_pck_set_dts(pck, dts);
+	gf_filter_pck_set_cts(pck, (tk->cts[0] + tk->shift > dts) ? tk->cts[0] + tk->shift : dts);
+	gf_filter_pck_send(pck);
+
+	tk->nb_wait--;
+	memmove(tk->wait, tk->wait + 1, tk->nb_wait * sizeof(tk->wait[0]));
+	memmove(tk->cts, tk->cts + 1, tk->nb_wait * sizeof(tk->cts[0]));
+	memmove(tk->times, tk->times + 1, tk->nb_wait * sizeof(tk->times[0]));
 }
 
 static GF_Err webmdmx_send_packets(GF_WebMDmxCtx *ctx)
@@ -279,11 +403,11 @@ static GF_Err webmdmx_send_packets(GF_WebMDmxCtx *ctx)
 	{
 		unsigned int track = 0, chunk, chunks = 0;
 		uint64_t tstamp = 0;
-		GF_FilterPid *opid;
+		Track *tk;
 
 		nestegg_packet_track(pkt, &track);
-		opid = (track < ctx->nb_tracks) ? ctx->opids[track] : NULL;
-		if (!opid)
+		tk = (track < ctx->nb_tracks) ? &ctx->tracks[track] : NULL;
+		if (!tk || !tk->opid)
 		{
 			nestegg_free_packet(pkt);
 			continue;
@@ -298,17 +422,42 @@ static GF_Err webmdmx_send_packets(GF_WebMDmxCtx *ctx)
 			size_t chunk_size = 0;
 			GF_FilterPacket *dst_pck;
 			u8 *output;
+			u64 cts;
+			u32 at;
+			int key;
 
 			if (nestegg_packet_data(pkt, chunk, &chunk_data, &chunk_size) != 0) continue;
 			if (!chunk_size) continue;
 
-			dst_pck = gf_filter_pck_new_alloc(opid, (u32)chunk_size, &output);
+			dst_pck = gf_filter_pck_new_alloc(tk->opid, tk->head_size + (u32)chunk_size, &output);
 			if (!dst_pck) continue;
 
-			memcpy(output, chunk_data, chunk_size);
-			gf_filter_pck_set_cts(dst_pck, tstamp);
-			gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
-			gf_filter_pck_send(dst_pck);
+			if (tk->head_size)
+				memcpy(output, tk->head, tk->head_size);
+			memcpy(output + tk->head_size, chunk_data, chunk_size);
+			/* the packets of a block follow each other, and the block gives the
+			 * time of the first one only */
+			cts = (tstamp + chunk * tk->duration) / (1000000000 / TIMESCALE);
+			/* rounded up, so that it never seems shorter than the packet */
+			if (tk->duration)
+				gf_filter_pck_set_duration(dst_pck, (u32)((tk->duration + 1000000000 / TIMESCALE - 1) / (1000000000 / TIMESCALE)));
+			if (!tk->reorder)
+			{
+				gf_filter_pck_set_cts(dst_pck, cts);
+				gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
+				gf_filter_pck_send(dst_pck);
+				continue;
+			}
+			key = nestegg_packet_has_keyframe(pkt);
+			gf_filter_pck_set_sap(dst_pck, (key == NESTEGG_PACKET_HAS_KEYFRAME_FALSE) ? GF_FILTER_SAP_NONE : GF_FILTER_SAP_1);
+			if (tk->nb_wait == REORDER)
+				video_packet(tk);
+			tk->wait[tk->nb_wait] = dst_pck;
+			tk->cts[tk->nb_wait] = cts;
+			for (at = tk->nb_wait; at && (tk->times[at - 1] > cts); at--)
+				tk->times[at] = tk->times[at - 1];
+			tk->times[at] = cts;
+			tk->nb_wait++;
 		}
 
 		nestegg_free_packet(pkt);
@@ -318,7 +467,9 @@ static GF_Err webmdmx_send_packets(GF_WebMDmxCtx *ctx)
 		u32 i;
 		for (i = 0; i < ctx->nb_tracks; i++)
 		{
-			if (ctx->opids[i]) gf_filter_pid_set_eos(ctx->opids[i]);
+			while (ctx->tracks[i].nb_wait)
+				video_packet(&ctx->tracks[i]);
+			if (ctx->tracks[i].opid) gf_filter_pid_set_eos(ctx->tracks[i].opid);
 		}
 	}
 
@@ -370,12 +521,30 @@ static void webmdmx_finalize(GF_Filter *filter)
 		gf_fclose(ctx->fp);
 		ctx->fp = NULL;
 	}
-	if (ctx->opids)
+	if (ctx->tracks)
 	{
-		gf_free(ctx->opids);
-		ctx->opids = NULL;
+		u32 i;
+		for (i = 0; i < ctx->nb_tracks; i++)
+			drop_waiting(&ctx->tracks[i]);
+		gf_free(ctx->tracks);
+		ctx->tracks = NULL;
 		ctx->nb_tracks = 0;
 	}
+}
+
+/* The reframers of AC-3 and others find their frames inside these files: this
+ * one has to say that they are its own. */
+static const char *webmdmx_probe_data(const u8 *data, u32 size, GF_FilterProbeScore *score)
+{
+	u32 i;
+
+	if ((size < 32) || (data[0] != 0x1A) || (data[1] != 0x45) || (data[2] != 0xDF) || (data[3] != 0xA3))
+		return NULL;
+	*score = GF_FPROBE_SUPPORTED;
+	for (i = 4; (i < 60) && (i + 4 <= size); i++)
+		if (!memcmp(data + i, "webm", 4))
+			return "video/webm";
+	return "video/x-matroska";
 }
 
 static const GF_FilterCapability WebMDmxCaps[] =
@@ -392,6 +561,8 @@ static const GF_FilterCapability WebMDmxCaps[] =
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AV1),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_VP8),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_VP9),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AVC),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_HEVC),
 		{0},
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "webm|mkv"),
@@ -399,15 +570,30 @@ static const GF_FilterCapability WebMDmxCaps[] =
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_VORBIS),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_OPUS),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AAC_MPEG4),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_FLAC),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_MPEG_AUDIO),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_EAC3),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_TRUEHD),
+		/* AC-3 goes through a reframer. The decoders of the two above take what
+		 * they are given, and do not say so in their capabilities */
+		{0},
+		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "webm|mkv"),
+		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "video/webm|audio/webm|video/x-matroska|audio/x-matroska|video/matroska|application/x-matroska"),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
+		CAP_BOOL(GF_CAPS_OUTPUT, GF_PROP_PID_UNFRAMED, GF_TRUE),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AC3),
 };
 
 GF_FilterRegister WebMDmxRegister = {
 	.name = "webmdmx",
 	GF_FS_SET_DESCRIPTION("WebM/Matroska demultiplexer")
-		GF_FS_SET_HELP("This filter demultiplexes WebM/Matroska files using nestegg, exposing the first AV1/VP8/VP9 video track and every Vorbis/Opus audio track, framed for downstream decoders (libaom for AV1, libvpx for VP8/VP9, vorbis for Vorbis, libopus for Opus).")
+		GF_FS_SET_HELP("This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264 or HEVC, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD or MLP, for the filters that decode them.")
 			.private_size = sizeof(GF_WebMDmxCtx),
 	SETCAPS(WebMDmxCaps),
 	.configure_pid = webmdmx_configure_pid,
+	.probe_data = webmdmx_probe_data,
 	.process = webmdmx_process,
 	.process_event = webmdmx_process_event,
 	.finalize = webmdmx_finalize,

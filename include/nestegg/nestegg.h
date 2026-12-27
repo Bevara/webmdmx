@@ -78,6 +78,10 @@ extern "C" {
 #define NESTEGG_CODEC_FLAC    8       /**< Track uses FLAC codec. */
 #define NESTEGG_CODEC_MP3     9       /**< Track uses MP3 codec */
 #define NESTEGG_CODEC_PCM     10      /**< Track uses PCM codec. */
+/* added for the Bevara player */
+#define NESTEGG_CODEC_AC3     11      /**< Track uses AC-3 codec. */
+#define NESTEGG_CODEC_EAC3    12      /**< Track uses E-AC-3 codec. */
+#define NESTEGG_CODEC_TRUEHD  13      /**< Track uses Dolby TrueHD or MLP codec. */
 #define NESTEGG_CODEC_UNKNOWN INT_MAX /**< Track uses unknown codec. */
 
 #define NESTEGG_VIDEO_MONO              0 /**< Track is mono video. */
@@ -372,6 +376,17 @@ int nestegg_track_encoding(nestegg * context, unsigned int track);
 int nestegg_track_content_enc_key_id(nestegg * context, unsigned int track,
                                      unsigned char const ** content_enc_key_id,
                                      size_t * content_enc_key_id_length);
+
+/** Query what was taken off the start of every packet of @a track (the header
+    stripping of Matroska). Added for the Bevara player.
+    @param context Stream context initialized by #nestegg_init.
+    @param track   Zero based track number.
+    @param data    Storage for the bytes to put back, NULL if there are none.
+    @param length  Storage for their number.
+    @retval  0 Success.
+    @retval -1 The packets are compressed some other way. */
+int nestegg_track_stripped_header(nestegg * context, unsigned int track,
+                                  unsigned char ** data, size_t * length);
 
 /** Query the default frame duration for @a track.  For a video track, this
     is typically the inverse of the video frame rate.

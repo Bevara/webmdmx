@@ -113,6 +113,9 @@
 
 /* Encryption Elements */
 #define ID_CONTENT_ENCRYPTION       0x5035
+#define ID_CONTENT_COMPRESSION      0x5034
+#define ID_CONTENT_COMP_ALGO        0x4254
+#define ID_CONTENT_COMP_SETTINGS    0x4255
 #define ID_CONTENT_ENC_ALGO         0x47e1
 #define ID_CONTENT_ENC_KEY_ID       0x47e2
 #define ID_CONTENT_ENC_AES_SETTINGS 0x47e7
@@ -217,6 +220,10 @@ enum ebml_read_state {
 #define TRACK_ID_AAC_MP4_SSR        "A_AAC/MPEG4/SSR"
 #define TRACK_ID_FLAC               "A_FLAC"
 #define TRACK_ID_MP3                "A_MPEG/L3"
+#define TRACK_ID_AC3                "A_AC3"
+#define TRACK_ID_EAC3               "A_EAC3"
+#define TRACK_ID_TRUEHD             "A_TRUEHD"
+#define TRACK_ID_MLP                "A_MLP"
 #define TRACK_ID_PCM_FLOAT          "A_PCM/FLOAT/IEEE"
 #define TRACK_ID_PCM_INT_BE         "A_PCM/INT/BIG"
 #define TRACK_ID_PCM_INT_LE         "A_PCM/INT/LIT"
@@ -362,9 +369,15 @@ struct content_encryption {
   struct ebml_list content_enc_aes_settings;
 };
 
+struct content_compression {
+  struct ebml_type content_comp_algo;
+  struct ebml_type content_comp_settings;
+};
+
 struct content_encoding {
   struct ebml_type content_encoding_type;
   struct ebml_list content_encryption;
+  struct ebml_list content_compression;
 };
 
 struct content_encodings {
@@ -650,9 +663,16 @@ static struct ebml_element_desc ne_content_encryption_elements[] = {
   E_LAST
 };
 
+static struct ebml_element_desc ne_content_compression_elements[] = {
+  E_FIELD_DEFAULT_UINT(ID_CONTENT_COMP_ALGO, struct content_compression, content_comp_algo, 0),
+  E_FIELD(ID_CONTENT_COMP_SETTINGS, TYPE_BINARY, struct content_compression, content_comp_settings),
+  E_LAST
+};
+
 static struct ebml_element_desc ne_content_encoding_elements[] = {
   E_FIELD_DEFAULT_UINT(ID_CONTENT_ENCODING_TYPE, struct content_encoding, content_encoding_type, 0),
   E_MASTER(ID_CONTENT_ENCRYPTION, TYPE_MASTER, struct content_encoding, content_encryption),
+  E_MASTER(ID_CONTENT_COMPRESSION, TYPE_MASTER, struct content_encoding, content_compression),
   E_LAST
 };
 
@@ -3001,6 +3021,17 @@ nestegg_track_codec_id(nestegg * ctx, unsigned int track)
   if (strcmp(codec_id, TRACK_ID_MP3) == 0)
     return NESTEGG_CODEC_MP3;
 
+  if (strcmp(codec_id, TRACK_ID_AC3) == 0 ||
+      strncmp(codec_id, TRACK_ID_AC3 "/", 6) == 0)
+    return NESTEGG_CODEC_AC3;
+
+  if (strcmp(codec_id, TRACK_ID_EAC3) == 0)
+    return NESTEGG_CODEC_EAC3;
+
+  if (strcmp(codec_id, TRACK_ID_TRUEHD) == 0 ||
+      strcmp(codec_id, TRACK_ID_MLP) == 0)
+    return NESTEGG_CODEC_TRUEHD;
+
   if (strcmp(codec_id, TRACK_ID_PCM_FLOAT) == 0 ||
       strcmp(codec_id, TRACK_ID_PCM_INT_BE) == 0 ||
       strcmp(codec_id, TRACK_ID_PCM_INT_LE) == 0)
@@ -3412,6 +3443,42 @@ nestegg_track_content_enc_key_id(nestegg * ctx, unsigned int track, unsigned cha
   *content_enc_key_id = enc_key_id.data;
   *content_enc_key_id_length = enc_key_id.length;
 
+  return 0;
+}
+
+int
+nestegg_track_stripped_header(nestegg * ctx, unsigned int track,
+                              unsigned char ** data, size_t * length)
+{
+  struct track_entry * entry;
+  struct content_encoding * encoding;
+  struct content_compression * compression;
+  struct ebml_list_node * node;
+  struct ebml_binary settings;
+  uint64_t algo;
+
+  *data = NULL;
+  *length = 0;
+
+  entry = ne_find_track_entry(ctx, track);
+  if (!entry)
+    return -1;
+
+  node = entry->content_encodings.content_encoding.head;
+  if (!node)
+    return 0;
+  encoding = node->data;
+  /* several encodings one after the other, or an encryption */
+  if (node->next || !encoding->content_compression.head)
+    return -1;
+  compression = encoding->content_compression.head->data;
+  algo = 0;
+  if (ne_get_uint(compression->content_comp_algo, &algo) != 0 || algo != 3)
+    return -1;
+  if (ne_get_binary(compression->content_comp_settings, &settings) != 0)
+    return 0;
+  *data = settings.data;
+  *length = settings.length;
   return 0;
 }
 
