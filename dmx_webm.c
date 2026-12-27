@@ -44,6 +44,11 @@ typedef struct
 	/* duration of a packet, 0 if the file does not say */
 	u64 duration;
 
+	/* raw sound: the bytes of a sample of all channels, and the samples sent */
+	u32 frame_size, rate;
+	u32 swap; /* the bytes of a sample to put in the other order */
+	u64 samples;
+
 	/* H.264 and HEVC: the packets whose decoding time is not known yet, and the
 	 * presentation times that were not given as decoding times yet, sorted */
 	Bool reorder;
@@ -135,12 +140,10 @@ static GF_Err webmdmx_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		gf_filter_pid_send_event(ctx->ipid, &fevt);
 	}
 
-	/* nestegg lit un fichier : il faut un chemin local. Sur une source HTTP il
-	 * n'apparait qu'une fois le telechargement termine, en reponse au
-	 * PLAY_HINT ci-dessus. Refuser ici (GF_NOT_SUPPORTED) mettait le filtre sur
-	 * liste noire avant meme que la source ait pu repondre ; on accepte donc la
-	 * connexion et on relit la propriete au moment d'ouvrir (webmdmx_process
-	 * n'ouvre de toute facon qu'a la fin du flux d'entree). */
+	/* nestegg reads a file, whose path is only known once an HTTP source has been
+	 * downloaded, in answer to the PLAY_HINT above. Refusing the connection here
+	 * would blacklist the filter before that: the path is read again when the file
+	 * is opened, at the end of the input (webmdmx_process). */
 	p = gf_filter_pid_get_property(ctx->ipid, GF_PROP_PID_FILEPATH);
 	if (p) ctx->src_url = p->value.string;
 
@@ -161,6 +164,23 @@ static Bool webmdmx_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
 		return GF_FALSE;
 	default:
 		return GF_FALSE;
+	}
+}
+
+/* The format of raw sound in GPAC, 0 if there is none for it. */
+static u32 pcm_format(int nestegg_codec, u32 depth)
+{
+	if (nestegg_codec == NESTEGG_CODEC_PCM_FLOAT)
+		return (depth == 32) ? GF_AUDIO_FMT_FLT : (depth == 64) ? GF_AUDIO_FMT_DBL : 0;
+	/* 8 bits have no order, and no sign. The highest byte first is turned round
+	 * here: GPAC converts 24 bits of that order with 8 bits of precision. */
+	switch (depth)
+	{
+	case 8: return GF_AUDIO_FMT_U8;
+	case 16: return GF_AUDIO_FMT_S16;
+	case 24: return GF_AUDIO_FMT_S24;
+	case 32: return GF_AUDIO_FMT_S32;
+	default: return 0;
 	}
 }
 
@@ -227,6 +247,7 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 			case NESTEGG_CODEC_VP9: gpac_codec = GF_CODECID_VP9; break;
 			case NESTEGG_CODEC_AVC: gpac_codec = GF_CODECID_AVC; break;
 			case NESTEGG_CODEC_HEVC: gpac_codec = GF_CODECID_HEVC; break;
+			case NESTEGG_CODEC_FFV1: gpac_codec = GF_CODECID_FFV1; break;
 			default: continue;
 			}
 
@@ -250,6 +271,11 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 		else if (track_type == NESTEGG_TRACK_AUDIO)
 		{
 			nestegg_audio_params aparams;
+			u32 pcm = 0;
+
+			memset(&aparams, 0, sizeof(aparams));
+			if (nestegg_track_audio_params(ctx->demux, i, &aparams) != 0)
+				memset(&aparams, 0, sizeof(aparams));
 
 			switch (nestegg_codec)
 			{
@@ -261,6 +287,13 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 			case NESTEGG_CODEC_AC3: gpac_codec = GF_CODECID_AC3; break;
 			case NESTEGG_CODEC_EAC3: gpac_codec = GF_CODECID_EAC3; break;
 			case NESTEGG_CODEC_TRUEHD: gpac_codec = GF_CODECID_TRUEHD; break;
+			case NESTEGG_CODEC_PCM:
+			case NESTEGG_CODEC_PCM_BE:
+			case NESTEGG_CODEC_PCM_FLOAT:
+				pcm = pcm_format(nestegg_codec, aparams.depth);
+				if (!pcm || !aparams.channels || (aparams.rate < 1)) continue;
+				gpac_codec = GF_CODECID_RAW;
+				break;
 			default: continue;
 			}
 
@@ -275,13 +308,17 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 				(gpac_codec == GF_CODECID_AC3) || (gpac_codec == GF_CODECID_EAC3) || (gpac_codec == GF_CODECID_TRUEHD)));
 			gf_filter_pid_set_property(opid, GF_PROP_PID_TIMESCALE, &PROP_UINT(TIMESCALE));
 
-			memset(&aparams, 0, sizeof(aparams));
-			if (nestegg_track_audio_params(ctx->demux, i, &aparams) == 0)
+			if (aparams.rate > 0)
+				gf_filter_pid_set_property(opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT((u32)aparams.rate));
+			if (aparams.channels)
+				gf_filter_pid_set_property(opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(aparams.channels));
+			if (pcm)
 			{
-				if (aparams.rate > 0)
-					gf_filter_pid_set_property(opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT((u32)aparams.rate));
-				if (aparams.channels)
-					gf_filter_pid_set_property(opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(aparams.channels));
+				ctx->tracks[i].rate = (u32)aparams.rate;
+				ctx->tracks[i].swap = (nestegg_codec == NESTEGG_CODEC_PCM_BE) ? aparams.depth / 8 : 0;
+				ctx->tracks[i].frame_size = aparams.channels * aparams.depth / 8;
+				gf_filter_pid_set_property(opid, GF_PROP_PID_AUDIO_FORMAT, &PROP_UINT(pcm));
+				gf_filter_pid_set_property(opid, GF_PROP_PID_TIMESCALE, &PROP_UINT((u32)aparams.rate));
 			}
 
 			/* the times of the blocks are rounded to the millisecond: without a
@@ -324,8 +361,9 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 		else continue;
 
 		/* the configuration that MP4 gives too, which for FLAC goes without the
-		 * four letters of the file */
-		if ((gpac_codec == GF_CODECID_AVC) || (gpac_codec == GF_CODECID_HEVC) || (gpac_codec == GF_CODECID_AAC_MPEG4) || (gpac_codec == GF_CODECID_FLAC))
+		 * four letters of the file, and for FFV1 without the header of AVI that
+		 * older files put before it */
+		if ((gpac_codec == GF_CODECID_AVC) || (gpac_codec == GF_CODECID_HEVC) || (gpac_codec == GF_CODECID_AAC_MPEG4) || (gpac_codec == GF_CODECID_FLAC) || (gpac_codec == GF_CODECID_FFV1))
 		{
 			unsigned char *dsi = NULL;
 			size_t dsi_size = 0;
@@ -335,6 +373,11 @@ static GF_Err webmdmx_open(GF_Filter *filter, GF_WebMDmxCtx *ctx)
 				{
 					dsi += 4;
 					dsi_size -= 4;
+				}
+				if ((gpac_codec == GF_CODECID_FFV1) && (dsi_size >= 40) && !memcmp(dsi + 16, "FFV1", 4))
+				{
+					dsi += 40;
+					dsi_size -= 40;
 				}
 				if (dsi_size)
 					gf_filter_pid_set_property(opid, GF_PROP_PID_DECODER_CONFIG, &PROP_DATA((u8 *)dsi, (u32)dsi_size));
@@ -438,6 +481,30 @@ static GF_Err webmdmx_send_packets(GF_WebMDmxCtx *ctx)
 			/* the packets of a block follow each other, and the block gives the
 			 * time of the first one only */
 			cts = (tstamp + chunk * tk->duration) / (1000000000 / TIMESCALE);
+			if (tk->frame_size)
+			{
+				/* the samples follow each other: the times of the blocks, rounded
+				 * to the millisecond, only tell where they start and where some
+				 * are missing */
+				const u64 at_block = (u64)((double)tstamp * tk->rate / 1000000000.0 + 0.5);
+				const u32 nb = (u32)(chunk_size / tk->frame_size);
+				if (tk->swap > 1)
+				{
+					u32 b, n;
+					for (n = 0; n < nb * tk->frame_size; n += tk->swap)
+						for (b = 0; b < tk->swap; b++)
+							output[tk->head_size + n + b] = chunk_data[n + tk->swap - 1 - b];
+				}
+				if (!chunk && ((at_block > tk->samples + tk->rate / 50) || !tk->started))
+					tk->samples = at_block;
+				tk->started = GF_TRUE;
+				gf_filter_pck_set_cts(dst_pck, tk->samples);
+				gf_filter_pck_set_duration(dst_pck, nb);
+				gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
+				gf_filter_pck_send(dst_pck);
+				tk->samples += nb;
+				continue;
+			}
 			/* rounded up, so that it never seems shorter than the packet */
 			if (tk->duration)
 				gf_filter_pck_set_duration(dst_pck, (u32)((tk->duration + 1000000000 / TIMESCALE - 1) / (1000000000 / TIMESCALE)));
@@ -553,14 +620,14 @@ static const GF_FilterCapability WebMDmxCaps[] =
 		 * takes it, so that sound in a second one is never found when filters are
 		 * loaded on demand. AC-3, E-AC-3 and TrueHD are unframed, see
 		 * webmdmx_open: a reframer may come in between, which cannot be told here
-		 * without telling it of the others. */
+		 * without telling it of the others. Raw sound is not told either: the graph
+		 * would then be built without the decoder that the other codecs need. It is
+		 * connected all the same beside a picture, but a file with raw sound alone
+		 * finds no way out. */
 		CAP_UINT(GF_CAPS_INPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_FILE),
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_FILE_EXT, "webm|mkv"),
-		/* Sans capacite MIME, ce demultiplexeur est injoignable via httpin : des
-		 * qu'un serveur renvoie un Content-Type exploitable, gpac passe le PID en
-		 * ext_not_trusted et cesse d'apparier sur l'extension (cf. filter.c,
-		 * gf_filter_pid_raw_new). Les demultiplexeurs amont equivalents (dmx_avi,
-		 * dmx_mpegps, dmx_ogg) declarent tous leur MIME pour cette raison. */
+		/* the MIME types are needed: once a server gives one, GPAC no longer
+		 * trusts the extension. The other demultiplexers declare theirs too. */
 		CAP_STRING(GF_CAPS_INPUT, GF_PROP_PID_MIME, "video/webm|audio/webm|video/x-matroska|audio/x-matroska|video/matroska|application/x-matroska"),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_VISUAL),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_STREAM_TYPE, GF_STREAM_AUDIO),
@@ -569,6 +636,7 @@ static const GF_FilterCapability WebMDmxCaps[] =
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_VP9),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AVC),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_HEVC),
+		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_FFV1),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_VORBIS),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_OPUS),
 		CAP_UINT(GF_CAPS_OUTPUT, GF_PROP_PID_CODECID, GF_CODECID_AAC_MPEG4),
@@ -582,7 +650,7 @@ static const GF_FilterCapability WebMDmxCaps[] =
 GF_FilterRegister WebMDmxRegister = {
 	.name = "webmdmx",
 	GF_FS_SET_DESCRIPTION("WebM/Matroska demultiplexer")
-		GF_FS_SET_HELP("This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264 or HEVC, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD or MLP, for the filters that decode them.")
+		GF_FS_SET_HELP("This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264, HEVC or FFV1, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD, MLP or, beside a picture, PCM, for the filters that decode them.")
 			.private_size = sizeof(GF_WebMDmxCtx),
 	SETCAPS(WebMDmxCaps),
 	.configure_pid = webmdmx_configure_pid,

@@ -223,6 +223,8 @@ enum ebml_read_state {
 #define TRACK_ID_AC3                "A_AC3"
 #define TRACK_ID_EAC3               "A_EAC3"
 #define TRACK_ID_TRUEHD             "A_TRUEHD"
+#define TRACK_ID_FFV1               "V_FFV1"
+#define TRACK_ID_VFW                "V_MS/VFW/FOURCC"
 #define TRACK_ID_MLP                "A_MLP"
 #define TRACK_ID_PCM_FLOAT          "A_PCM/FLOAT/IEEE"
 #define TRACK_ID_PCM_INT_BE         "A_PCM/INT/BIG"
@@ -3032,9 +3034,25 @@ nestegg_track_codec_id(nestegg * ctx, unsigned int track)
       strcmp(codec_id, TRACK_ID_MLP) == 0)
     return NESTEGG_CODEC_TRUEHD;
 
-  if (strcmp(codec_id, TRACK_ID_PCM_FLOAT) == 0 ||
-      strcmp(codec_id, TRACK_ID_PCM_INT_BE) == 0 ||
-      strcmp(codec_id, TRACK_ID_PCM_INT_LE) == 0)
+  if (strcmp(codec_id, TRACK_ID_FFV1) == 0)
+    return NESTEGG_CODEC_FFV1;
+
+  /* The older way: the header of a picture in AVI, whose bytes 16 to 19 name
+     the codec. */
+  if (strcmp(codec_id, TRACK_ID_VFW) == 0) {
+    struct ebml_binary header;
+    if (ne_get_binary(entry->codec_private, &header) == 0 &&
+        header.length >= 40 && memcmp(header.data + 16, "FFV1", 4) == 0)
+      return NESTEGG_CODEC_FFV1;
+  }
+
+  if (strcmp(codec_id, TRACK_ID_PCM_FLOAT) == 0)
+    return NESTEGG_CODEC_PCM_FLOAT;
+
+  if (strcmp(codec_id, TRACK_ID_PCM_INT_BE) == 0)
+    return NESTEGG_CODEC_PCM_BE;
+
+  if (strcmp(codec_id, TRACK_ID_PCM_INT_LE) == 0)
     return NESTEGG_CODEC_PCM;
 
   return NESTEGG_CODEC_UNKNOWN;
@@ -3068,7 +3086,7 @@ nestegg_track_codec_data_count(nestegg * ctx, unsigned int track,
   if (codec_id == NESTEGG_CODEC_OPUS || codec_id == NESTEGG_CODEC_PCM ||
       codec_id == NESTEGG_CODEC_AAC  || codec_id == NESTEGG_CODEC_FLAC ||
       codec_id == NESTEGG_CODEC_AVC || codec_id == NESTEGG_CODEC_HEVC ||
-      codec_id == NESTEGG_CODEC_AV1) {
+      codec_id == NESTEGG_CODEC_AV1 || codec_id == NESTEGG_CODEC_FFV1) {
     *count = 1;
     return 0;
   }

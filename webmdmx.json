@@ -1,11 +1,11 @@
 {
     "name": "webmdmx",
-    "version": "1.0.13",
+    "version": "1.0.14",
     "description": "WebM/Matroska demultiplexer",
     "filters": [
         "webmdmx"
     ],
-    "help": "This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264 or HEVC, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD or MLP, for the filters that decode them.",
+    "help": "This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264, HEVC or FFV1, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD, MLP or, beside a picture, PCM, for the filters that decode them.",
     "support": [
         "video"
     ],

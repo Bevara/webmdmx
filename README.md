@@ -1,12 +1,14 @@
 # webmdmx
-This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264 or HEVC, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD or MLP, for the filters that decode them.
+This filter demultiplexes WebM and Matroska files using nestegg: the first video track, in AV1, VP8, VP9, H.264, HEVC or FFV1, and every audio track in Vorbis, Opus, AAC, FLAC, MP3, AC-3, E-AC-3, Dolby TrueHD, MLP or, beside a picture, PCM, for the filters that decode them.
 
 ## What is read
 
 - The first video track and every audio track in one of these codecs. Each goes to its own
   filter: `libaom_1` (AV1), `libvpx_1` (VP8, VP9), `h264bsd_1` or `ffmpeg-h264_1` (H.264),
-  `libde265_1` (HEVC), `vorbis_1`, `libopus_1`, `libfaad_1` (AAC), `libflac_1`, `libmad_1`
-  (MP3), `liba52_1` (AC-3), `ffmpeg-eac3_1` (E-AC-3), `ffmpeg-truehd_1` (TrueHD, MLP).
+  `libde265_1` (HEVC), `ffmpeg-ffv1_1` (FFV1), `vorbis_1`, `libopus_1`, `libfaad_1` (AAC), `libflac_1`, `libmad_1`
+  (MP3), `liba52_1` (AC-3), `ffmpeg-eac3_1` (E-AC-3), `ffmpeg-truehd_1` (TrueHD, MLP). Raw sound needs none, but is
+  only read beside a picture.
+- FFV1 named the older way, `V_MS/VFW/FOURCC`, too.
 - Tracks whose packets had a common start taken off (header stripping). Those that are
   compressed with zlib, or encrypted, are left out.
 - Subtitles, chapters and attachments are left out.

@@ -82,6 +82,9 @@ extern "C" {
 #define NESTEGG_CODEC_AC3     11      /**< Track uses AC-3 codec. */
 #define NESTEGG_CODEC_EAC3    12      /**< Track uses E-AC-3 codec. */
 #define NESTEGG_CODEC_TRUEHD  13      /**< Track uses Dolby TrueHD or MLP codec. */
+#define NESTEGG_CODEC_FFV1    14      /**< Track uses FFV1 codec. */
+#define NESTEGG_CODEC_PCM_BE  15      /**< Track uses PCM, highest byte first. */
+#define NESTEGG_CODEC_PCM_FLOAT 16    /**< Track uses PCM in floating point. */
 #define NESTEGG_CODEC_UNKNOWN INT_MAX /**< Track uses unknown codec. */
 
 #define NESTEGG_VIDEO_MONO              0 /**< Track is mono video. */
